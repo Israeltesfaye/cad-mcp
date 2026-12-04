@@ -704,6 +704,12 @@ def get_latest_cad_outputs() -> str:
     return json.dumps({"output_directory": str(output_dir), "files": entries}, indent=2)
 
 
+@mcp.custom_route("/", methods=["GET"])
+async def health_check(request: Request) -> JSONResponse:
+    """Health check endpoint for cloud hosting platforms."""
+    return JSONResponse({"status": "ok", "service": "zoo-cad-mcp", "mcp_endpoint": "/mcp"})
+
+
 @mcp.custom_route("/outputs/{filename}", methods=["GET"])
 async def download_cad_output(request: Request) -> FileResponse | JSONResponse:
     """Serve generated CAD output files as downloadable HTTP attachments."""
@@ -728,5 +734,14 @@ if __name__ == "__main__":
 
         host = os.environ.get("HOST", "0.0.0.0")
         port = int(os.environ.get("PORT", "8000"))
-        app = mcp.sse_app() if transport == "sse" else mcp.streamable_http_app()
+        app_kwargs: dict[str, Any] = {}
+        if TransportSecuritySettings is not None:
+            app_kwargs["transport_security"] = TransportSecuritySettings(
+                enable_dns_rebinding_protection=False
+            )
+        app = (
+            mcp.sse_app(**app_kwargs)
+            if transport == "sse"
+            else mcp.streamable_http_app(**app_kwargs)
+        )
         uvicorn.run(app, host=host, port=port)
