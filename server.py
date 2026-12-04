@@ -20,15 +20,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from urllib.parse import quote
+
 import httpx
 import msgpack
 import websockets
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
 
 try:
-    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver import Context, MCPServer
     from mcp.server.transport_security import TransportSecuritySettings
 except ImportError:
-    from mcp.server.fastmcp import FastMCP as MCPServer
+    from mcp.server.fastmcp import Context, FastMCP as MCPServer
     TransportSecuritySettings = None  # type: ignore[assignment,misc]
 
 # Configure logging strictly to stderr so stdout remains clean for MCP stdio JSON-RPC.
@@ -48,28 +52,110 @@ mcp = MCPServer("zoo-cad-mcp")
 
 def _get_output_dir() -> Path:
     """Return the configured CAD output directory, creating it if needed."""
-    raw_dir = os.environ.get("CAD_OUTPUT_DIR", "./cad_outputs")
-    output_dir = Path(raw_dir).expanduser().resolve()
+    raw_dir = os.environ.get("CAD_OUTPUT_DIR")
+    if raw_dir:
+        output_dir = Path(raw_dir).expanduser().resolve()
+    else:
+        output_dir = Path(__file__).resolve().parent / "cad_outputs"
     output_dir.mkdir(parents=True, exist_ok=True)
     return output_dir
 
 
-def _get_api_token() -> str:
-    """Read ZOO_API_TOKEN from environment or raise a clear configuration error."""
-    token = os.environ.get("ZOO_API_TOKEN", "").strip()
-    if not token:
-        raise RuntimeError(
-            "Missing ZOO_API_TOKEN environment variable. "
-            "Set ZOO_API_TOKEN to your Zoo (KittyCAD) API key before calling CAD tools."
-        )
-    return token
+def _get_api_token(
+    api_key: Optional[str] = None,
+    ctx: Optional[Context] = None,
+) -> str:
+    """Resolve the user's Zoo API key from the tool argument or HTTP request headers.
+
+    Users must supply their own Zoo (KittyCAD) API key; there is no server-side fallback.
+    """
+    if api_key and api_key.strip():
+        return api_key.strip()
+
+    if ctx is not None:
+        headers = getattr(ctx, "headers", None) or {}
+        # Header names may be lowercase or mixed-case depending on the ASGI server.
+        lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+        x_key = lowered.get("x-zoo-api-key", "").strip()
+        if x_key:
+            return x_key
+        auth = lowered.get("authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            bearer_token = auth[7:].strip()
+            if bearer_token:
+                return bearer_token
+
+    raise RuntimeError(
+        "Missing Zoo API key. Provide your own Zoo (KittyCAD) API key via the "
+        "'api_key' tool parameter or the 'Authorization: Bearer <key>' / "
+        "'X-Zoo-Api-Key: <key>' HTTP header."
+    )
 
 
-def _get_headers() -> dict[str, str]:
+def _get_headers(
+    api_key: Optional[str] = None,
+    ctx: Optional[Context] = None,
+) -> dict[str, str]:
     """Build Authorization headers for Zoo API requests."""
     return {
-        "Authorization": f"Bearer {_get_api_token()}",
+        "Authorization": f"Bearer {_get_api_token(api_key=api_key, ctx=ctx)}",
     }
+
+
+def _build_download_url(filename: str, ctx: Optional[Context] = None) -> str:
+    """Build a downloadable HTTP URL for a generated CAD output file."""
+    base_url = os.environ.get("PUBLIC_BASE_URL", "").strip()
+    if not base_url and ctx is not None:
+        headers = getattr(ctx, "headers", None) or {}
+        lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+        host = lowered.get("host", "").strip()
+        if host:
+            proto = lowered.get("x-forwarded-proto", "http").split(",")[0].strip() or "http"
+            base_url = f"{proto}://{host}"
+    if not base_url:
+        port = os.environ.get("PORT", "8000").strip() or "8000"
+        base_url = f"http://localhost:{port}"
+    return f"{base_url.rstrip('/')}/outputs/{quote(filename)}"
+
+
+def _upload_to_r2_or_local_url(local_path: Path, ctx: Optional[Context] = None) -> str:
+    """Upload file to Cloudflare R2 if configured, otherwise return local /outputs/ URL."""
+    endpoint = os.environ.get("R2_ENDPOINT_URL", "").strip()
+    access_key = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+    secret_key = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+    bucket = os.environ.get("R2_BUCKET_NAME", "").strip()
+
+    if not (endpoint and access_key and secret_key and bucket):
+        return _build_download_url(local_path.name, ctx)
+
+    import boto3
+    from botocore.config import Config
+
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        config=Config(signature_version="s3v4"),
+        region_name="auto",
+    )
+    key = local_path.name
+    s3.upload_file(
+        str(local_path),
+        bucket,
+        key,
+        ExtraArgs={"ContentDisposition": f'attachment; filename="{key}"'},
+    )
+
+    public_url = os.environ.get("R2_PUBLIC_URL", "").strip()
+    if public_url:
+        return f"{public_url.rstrip('/')}/{quote(key)}"
+
+    return s3.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": bucket, "Key": key},
+        ExpiresIn=604800,  # 7 days
+    )
 
 
 def _slugify(text: str, max_length: int = 40) -> str:
@@ -149,6 +235,8 @@ async def generate_cad_from_description(
     prompt: str,
     output_format: Literal["step", "stl", "gltf", "obj", "ply", "fbx"] = "step",
     filename: Optional[str] = None,
+    api_key: Optional[str] = None,
+    ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Generate a 3D mechanical CAD model from a natural language description and save it locally.
 
@@ -170,7 +258,7 @@ async def generate_cad_from_description(
     output_dir = _get_output_dir()
     base_name = _build_base_filename(filename, prompt)
     ws_url = "wss://api.zoo.dev/ws/ml/copilot"
-    headers = _get_headers()
+    headers = _get_headers(api_key=api_key, ctx=ctx)
 
     logger.info("Connecting to Zookeeper copilot WebSocket: %s", ws_url)
     job_data: dict[str, Any] = {}
@@ -270,6 +358,7 @@ async def generate_cad_from_description(
         target_path = (output_dir / f"{base_name}.{output_format}").resolve()
         target_path.write_bytes(cad_bytes)
         result["saved_file_path"] = str(target_path)
+        result["download_url"] = _upload_to_r2_or_local_url(target_path, ctx)
         result["file_size_bytes"] = len(cad_bytes)
 
     kcl_code = _extract_kcl_source(job_data) or ("\n".join(kcl_parts).strip() or None)
@@ -278,6 +367,7 @@ async def generate_cad_from_description(
         kcl_path.write_text(kcl_code, encoding="utf-8")
         result["kcl_code"] = kcl_code
         result["kcl_file_path"] = str(kcl_path)
+        result["kcl_download_url"] = _upload_to_r2_or_local_url(kcl_path, ctx)
 
     if "saved_file_path" not in result and "kcl_file_path" not in result and "summary" not in result:
         raise RuntimeError(
@@ -291,6 +381,8 @@ async def generate_cad_from_description(
 async def convert_cad_file(
     input_file_path: str,
     output_format: Literal["step", "stl", "gltf", "obj", "iges", "ply", "fbx"],
+    api_key: Optional[str] = None,
+    ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Convert a local CAD file from one format to another and save it locally.
 
@@ -313,7 +405,7 @@ async def convert_cad_file(
     output_dir = _get_output_dir()
     raw_bytes = src_path.read_bytes()
 
-    async with httpx.AsyncClient(timeout=60.0, headers=_get_headers()) as client:
+    async with httpx.AsyncClient(timeout=60.0, headers=_get_headers(api_key=api_key, ctx=ctx)) as client:
         url = f"{ZOO_API_BASE}/file/conversion/{src_format}/{output_format}"
         logger.info("Converting %s -> %s via %s", src_format, output_format, url)
         resp = await client.post(url, content=raw_bytes)
@@ -340,6 +432,7 @@ async def convert_cad_file(
         "status": "completed",
         "input_file_path": str(src_path),
         "saved_file_path": str(target_path),
+        "download_url": _upload_to_r2_or_local_url(target_path, ctx),
         "file_size_bytes": len(converted_bytes),
         "src_format": src_format,
         "output_format": output_format,
@@ -352,6 +445,8 @@ async def calculate_mass_properties(
     material_density: float = 2700.0,
     material_density_unit: str = "kg:m3",
     mass_unit: str = "g",
+    api_key: Optional[str] = None,
+    ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Compute exact mass, volume, and surface area for a local CAD file.
 
@@ -374,7 +469,7 @@ async def calculate_mass_properties(
 
     raw_bytes = src_path.read_bytes()
 
-    async with httpx.AsyncClient(timeout=60.0, headers=_get_headers()) as client:
+    async with httpx.AsyncClient(timeout=60.0, headers=_get_headers(api_key=api_key, ctx=ctx)) as client:
         mass_task = client.post(
             f"{ZOO_API_BASE}/file/mass",
             params={
@@ -426,6 +521,8 @@ async def execute_kcl_script(
     kcl_code: str,
     output_format: Literal["step", "stl", "gltf", "obj"] = "step",
     filename: Optional[str] = None,
+    api_key: Optional[str] = None,
+    ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Execute a raw KCL (KittyCAD Modeling Language) script and save the resulting 3D file.
 
@@ -441,7 +538,7 @@ async def execute_kcl_script(
     output_dir = _get_output_dir()
     base_name = _build_base_filename(filename, "kcl_script")
 
-    async with httpx.AsyncClient(timeout=60.0, headers=_get_headers()) as client:
+    async with httpx.AsyncClient(timeout=60.0, headers=_get_headers(api_key=api_key, ctx=ctx)) as client:
         # Execute KCL via Zoo's file/conversion or modeling execution endpoint
         url = f"{ZOO_API_BASE}/file/conversion/kcl/{output_format}"
         logger.info("Executing KCL script via %s", url)
@@ -470,14 +567,16 @@ async def execute_kcl_script(
     return {
         "status": "completed",
         "saved_file_path": str(target_path),
+        "download_url": _upload_to_r2_or_local_url(target_path, ctx),
         "kcl_file_path": str(kcl_path),
+        "kcl_download_url": _upload_to_r2_or_local_url(kcl_path, ctx),
         "file_size_bytes": len(cad_bytes),
         "output_format": output_format,
     }
 
 
 @mcp.tool()
-async def list_generated_cad_files() -> dict[str, Any]:
+async def list_generated_cad_files(ctx: Optional[Context] = None) -> dict[str, Any]:
     """List all generated and converted CAD files currently saved in CAD_OUTPUT_DIR.
 
     Returns:
@@ -499,6 +598,7 @@ async def list_generated_cad_files() -> dict[str, Any]:
                         stat.st_mtime, tz=timezone.utc
                     ).isoformat(),
                     "absolute_path": str(entry.resolve()),
+                    "download_url": _build_download_url(entry.name, ctx),
                 }
             )
 
@@ -514,6 +614,7 @@ async def export_2d_drawing(
     input_file_path: str,
     output_format: Literal["svg", "dxf"] = "svg",
     projection_dir: Literal["top", "front", "right", "iso"] = "top",
+    ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Project a 3D STEP CAD file into a 2D engineering drawing (SVG or DXF).
 
@@ -564,6 +665,7 @@ async def export_2d_drawing(
         "status": "completed",
         "input_file_path": str(src_path),
         "saved_file_path": str(target_path),
+        "download_url": _upload_to_r2_or_local_url(target_path, ctx),
         "file_size_bytes": target_path.stat().st_size,
         "output_format": output_format,
         "projection_dir": projection_dir,
@@ -602,11 +704,29 @@ def get_latest_cad_outputs() -> str:
     return json.dumps({"output_directory": str(output_dir), "files": entries}, indent=2)
 
 
+@mcp.custom_route("/outputs/{filename}", methods=["GET"])
+async def download_cad_output(request: Request) -> FileResponse | JSONResponse:
+    """Serve generated CAD output files as downloadable HTTP attachments."""
+    filename = request.path_params.get("filename", "")
+    output_dir = _get_output_dir()
+    target = (output_dir / filename).resolve()
+    if target.parent != output_dir or not target.is_file():
+        return JSONResponse({"error": "File not found"}, status_code=404)
+    return FileResponse(
+        path=target,
+        filename=target.name,
+        content_disposition_type="attachment",
+    )
+
+
 if __name__ == "__main__":
     transport = os.environ.get("MCP_TRANSPORT", "stdio").strip().lower()
-    run_kwargs: dict[str, Any] = {}
-    if transport != "stdio" and TransportSecuritySettings is not None:
-        run_kwargs["transport_security"] = TransportSecuritySettings(
-            enable_dns_rebinding_protection=False
-        )
-    mcp.run(transport=transport, **run_kwargs)
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+    else:
+        import uvicorn
+
+        host = os.environ.get("HOST", "0.0.0.0")
+        port = int(os.environ.get("PORT", "8000"))
+        app = mcp.sse_app() if transport == "sse" else mcp.streamable_http_app()
+        uvicorn.run(app, host=host, port=port)
