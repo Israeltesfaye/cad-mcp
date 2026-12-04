@@ -516,7 +516,6 @@ async def calculate_mass_properties(
     }
 
 
-@mcp.tool()
 async def execute_kcl_script(
     kcl_code: str,
     output_format: Literal["step", "stl", "gltf", "obj"] = "step",
